@@ -65,6 +65,7 @@ module init_atm_cases
       type (mpas_pool_type), pointer :: diag
       type (mpas_pool_type), pointer :: diag_physics
       type (mpas_pool_type), pointer :: lbc_state
+      type (mpas_pool_type), pointer :: fdda_state
 
       integer, pointer :: config_init_case
       logical, pointer :: config_static_interp
@@ -82,7 +83,7 @@ module init_atm_cases
       real (kind=RKIND), pointer :: Time
 
       type (MPAS_Time_type)  :: curr_time, stop_time, start_time
-      type (MPAS_TimeInterval_type)  :: clock_interval, lbc_stream_interval, surface_stream_interval
+      type (MPAS_TimeInterval_type)  :: clock_interval, lbc_stream_interval, surface_stream_interval, fdda_stream_interval
       type (MPAS_TimeInterval_type)  :: time_since_start
       character(len=StrKIND) :: timeStart,timeString
 
@@ -450,6 +451,69 @@ module init_atm_cases
             call mpas_log_write(' returned from test case setup ')
             block_ptr => block_ptr % next
          end do
+
+      else if (config_init_case == 11 ) then
+
+         call mpas_log_write('FDDA analysis nudging case')
+
+         !
+         ! Check that the first-guess interval (which is the same as the clock timestep)
+         ! matches the output interval of the 'fdda' stream
+         !
+         clock_interval = mpas_get_clock_timestep(domain % clock, ierr=ierr)
+         fdda_stream_interval = MPAS_stream_mgr_get_stream_interval(stream_manager, 'fdda', MPAS_STREAM_OUTPUT, ierr)
+         if (clock_interval /= fdda_stream_interval) then
+            call mpas_log_write('****************************************************************',   messageType=MPAS_LOG_ERR)
+            call mpas_log_write('The intermediate file interval specified by ''config_fg_interval''', messageType=MPAS_LOG_ERR)
+            call mpas_log_write('does not match the output_interval for the ''fdda'' stream.',         messageType=MPAS_LOG_ERR)
+            call mpas_log_write('Please correct the namelist.init_atmosphere and/or',                 messageType=MPAS_LOG_ERR)
+            call mpas_log_write('streams.init_atmosphere files.',                                     messageType=MPAS_LOG_ERR)
+            call mpas_log_write('****************************************************************',   messageType=MPAS_LOG_CRIT)
+         end if
+
+         curr_time = mpas_get_clock_time(domain % clock, MPAS_NOW)
+         stop_time = mpas_get_clock_time(domain % clock, MPAS_STOP_TIME)
+
+         do while (curr_time <= stop_time)
+
+            block_ptr => domain % blocklist
+            do while (associated(block_ptr))
+               call mpas_pool_get_subpool(block_ptr % structs, 'mesh', mesh)
+               call mpas_pool_get_subpool(block_ptr % structs, 'fg', fg)
+               call mpas_pool_get_subpool(block_ptr % structs, 'state', state)
+               call mpas_pool_get_subpool(block_ptr % structs, 'diag', diag)
+               call mpas_pool_get_subpool(block_ptr % structs, 'fdda_state', fdda_state)
+
+               call mpas_pool_get_array(state, 'xtime', xtime)
+
+               call mpas_pool_get_dimension(block_ptr % dimensions, 'nCells', nCells)
+               call mpas_pool_get_dimension(block_ptr % dimensions, 'nEdges', nEdges)
+               call mpas_pool_get_dimension(block_ptr % dimensions, 'nVertLevels', nVertLevels)
+              
+               call mpas_get_time(curr_time, dateTimeString=timeString)
+               xtime = timeString   ! Set field valid time, xtime, to the current time in the time loop
+
+               call init_atm_case_fdda(timeString, block_ptr, mesh, nCells, nEdges, nVertLevels, fg, state, &
+                                      diag, fdda_state, block_ptr % dimensions, block_ptr % configs)
+
+
+               block_ptr => block_ptr % next
+            end do
+
+            call mpas_stream_mgr_write(stream_manager, streamID='fdda', ierr=ierr)
+            call mpas_stream_mgr_reset_alarms(stream_manager, streamID='fdda', direction=MPAS_STREAM_OUTPUT, ierr=ierr)
+
+            call mpas_advance_clock(domain % clock)
+            curr_time = mpas_get_clock_time(domain % clock, MPAS_NOW)
+
+         end do
+
+         !
+         ! Ensure that no output alarms are still ringing for the 'fdda' stream after
+         ! we exit the time loop above; the main run routine may write out all other
+         ! output streams with ringing alarms.
+         !
+         call mpas_stream_mgr_reset_alarms(stream_manager, streamID='fdda', direction=MPAS_STREAM_OUTPUT, ierr=ierr)
 
       else if (config_init_case == 13 ) then
 
@@ -4126,7 +4190,7 @@ module init_atm_cases
       integer :: nfglevels_actual
       integer, pointer :: index_qv, index_qc, index_qr, index_qi, index_qs, index_qg, index_ni, index_nc, index_nr, index_ns, index_ng
       integer, pointer :: index_nwfa, index_nifa
-      integer, pointer :: index_smoke_fine => null(), index_dust_fine => null(), index_dust_coarse => null()
+      integer, pointer :: index_smoke_fine => null(), index_dust_fine => null(), index_dust_coarse => null(), index_unspc_fine => null()
 
       integer, dimension(5) :: interp_list
       real (kind=RKIND) :: maskval
@@ -4143,7 +4207,7 @@ module init_atm_cases
       real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ1,sorted_arrQ2,sorted_arrQ3,sorted_arrQ4,sorted_arrQ5,sorted_arrQ6,sorted_arrQ7,sorted_arrQ8
       real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ9,sorted_arrQ10
 ! Chemistry
-      real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ11,sorted_arrQ12,sorted_arrQ13
+      real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ11,sorted_arrQ12,sorted_arrQ13,sorted_arrQ14
 
 
       integer, dimension(:), pointer :: bdyMaskCell
@@ -4215,7 +4279,7 @@ module init_atm_cases
       integer, pointer :: config_theta_adv_order
       real (kind=RKIND), pointer :: config_coef_3rd_order
       logical, pointer :: config_blend_bdy_terrain
-      character (len=StrKIND), pointer :: config_smoke_scheme, config_dust_scheme
+      character (len=StrKIND), pointer :: config_smoke_scheme, config_dust_scheme, config_anthro_scheme
 
       character (len=StrKIND), pointer :: config_extrap_airtemp
       integer :: extrap_airtemp
@@ -4280,8 +4344,19 @@ module init_atm_cases
       real (kind=RKIND), dimension(:), pointer :: soilz
 ! Chemistry
       real (kind=RKIND), dimension(:,:), pointer :: smoke_fine_fg
+      real (kind=RKIND), dimension(:,:), pointer :: sulphate_fg
+      real (kind=RKIND), dimension(:,:), pointer :: om_ho_fg
+      real (kind=RKIND), dimension(:,:), pointer :: om_hi_fg
+      real (kind=RKIND), dimension(:,:), pointer :: bc_ho_fg
+      real (kind=RKIND), dimension(:,:), pointer :: bc_hi_fg
       real (kind=RKIND), dimension(:,:), pointer :: dust_fine_fg
       real (kind=RKIND), dimension(:,:), pointer :: dust_coarse_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust1_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust2_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust3_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust4_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust5_fg
+      real (kind=RKIND), dimension(:,:), pointer :: unspc_fine_fg
       real (kind=RKIND), parameter :: conv_aer_kg2ug = 1.e9
 
       type (hashtable), allocatable :: level_hash
@@ -4323,6 +4398,7 @@ module init_atm_cases
       call mpas_pool_get_config(configs, 'config_interface_projection', config_interface_projection)
       call mpas_pool_get_config(configs, 'config_smoke_scheme', config_smoke_scheme)
       call mpas_pool_get_config(configs, 'config_dust_scheme', config_dust_scheme)
+      call mpas_pool_get_config(configs, 'config_anthro_scheme', config_anthro_scheme)
       
       call mpas_pool_get_config(configs, 'config_extrap_airtemp', config_extrap_airtemp)
       if (trim(config_extrap_airtemp) == 'constant') then
@@ -4448,13 +4524,28 @@ module init_atm_cases
 ! Chemistry
       ! Nullify first: these are only fetched when the scheme is on, and
       ! associated() on an undefined pointer is undefined behaviour.
-      nullify(smoke_fine_fg, dust_fine_fg, dust_coarse_fg)
+      nullify(smoke_fine_fg, dust_fine_fg, dust_coarse_fg, unspc_fine_fg)
+      nullify(sulphate_fg, om_ho_fg, om_hi_fg, bc_ho_fg, bc_hi_fg)
+      nullify(dust1_fg, dust2_fg, dust3_fg, dust4_fg, dust5_fg)
       if ( config_smoke_scheme .ne. 'off' ) then
          call mpas_pool_get_array(fg, 'smoke_fine', smoke_fine_fg)
+         call mpas_pool_get_array(fg, 'sulphate', sulphate_fg)
+         call mpas_pool_get_array(fg, 'om_ho', om_ho_fg)
+         call mpas_pool_get_array(fg, 'om_hi', om_hi_fg)
+         call mpas_pool_get_array(fg, 'bc_ho', bc_ho_fg)
+         call mpas_pool_get_array(fg, 'bc_hi', bc_hi_fg)
       endif
       if ( config_dust_scheme .ne. 'off' ) then
          call mpas_pool_get_array(fg, 'dust_fine', dust_fine_fg)
          call mpas_pool_get_array(fg, 'dust_coarse', dust_coarse_fg)
+         call mpas_pool_get_array(fg, 'dust1', dust1_fg)
+         call mpas_pool_get_array(fg, 'dust2', dust2_fg)
+         call mpas_pool_get_array(fg, 'dust3', dust3_fg)
+         call mpas_pool_get_array(fg, 'dust4', dust4_fg)
+         call mpas_pool_get_array(fg, 'dust5', dust5_fg)
+      endif
+      if ( config_anthro_scheme .ne. 'off' ) then
+         call mpas_pool_get_array(fg, 'unspc_fine', unspc_fine_fg)
       endif
 
       call mpas_pool_get_dimension(dims, 'nVertLevels', nz1)
@@ -4482,6 +4573,9 @@ module init_atm_cases
       if ( config_dust_scheme .ne. 'off' ) then
          call mpas_pool_get_dimension(state, 'index_dust_fine',index_dust_fine)
          call mpas_pool_get_dimension(state, 'index_dust_coarse',index_dust_coarse)
+      endif
+      if ( config_anthro_scheme .ne. 'off' ) then
+         call mpas_pool_get_dimension(state, 'index_unspc_fine',index_unspc_fine)
       endif
 
       xnutr = 0.
@@ -5129,6 +5223,17 @@ module init_atm_cases
              trim(field % field) == 'SKINTEMP' .or. &
 ! Chemistry
              trim(field % field) == 'SMKF' .or. &
+             trim(field % field) == 'SULPH' .or. &
+             trim(field % field) == 'OMHO' .or. &
+             trim(field % field) == 'OMHI' .or. &
+             trim(field % field) == 'BCHO' .or. &
+             trim(field % field) == 'BCHI' .or. &
+             trim(field % field) == 'UNSF' .or. &
+             trim(field % field) == 'DUST1' .or. &
+             trim(field % field) == 'DUST2' .or. &
+             trim(field % field) == 'DUST3' .or. &
+             trim(field % field) == 'DUST4' .or. &
+             trim(field % field) == 'DUST5' .or. &
              trim(field % field) == 'DSTF' .or. &
              trim(field % field) == 'DSTC') then
 
@@ -5427,6 +5532,51 @@ module init_atm_cases
                 call mpas_pool_get_array(fg, 'smoke_fine', destField2d)
                 ndims = 2
               endif
+            else if (trim(field % field) == 'SULPH' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating SULPH at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'sulphate', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'OMHO' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating OMHO at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'om_ho', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'OMHI' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating OMHI at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'om_hi', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'BCHO' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating BCHO at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'bc_ho', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'BCHI' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating BCHI at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'bc_hi', destField2d)
+                ndims = 2
+              endif
             else if (trim(field % field) == 'DSTF' ) then
               if ( config_dust_scheme .ne. 'off' ) then
                 call mpas_log_write('Interpolating DSTFN at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
@@ -5443,6 +5593,60 @@ module init_atm_cases
                 latPoints => latCell
                 lonPoints => lonCell
                 call mpas_pool_get_array(fg, 'dust_coarse', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST1') then
+              if ( config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST1 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust1', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST2') then
+              if ( config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST2 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust2', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST3') then
+              if ( config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST3 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust3', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST4') then
+              if ( config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST4 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust4', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST5') then
+              if ( config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST5 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust5', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'UNSF' ) then
+              if ( config_anthro_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating UNSF at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'unspc_fine', destField2d)
                 ndims = 2
               endif
             else if (trim(field % field) == 'GHT') then
@@ -7226,6 +7430,7 @@ call mpas_log_write('Done with soil consistency check')
       if (associated(index_smoke_fine   )) allocate(sorted_arrQ11(2,nfglevels_actual))
       if (associated(index_dust_fine    )) allocate(sorted_arrQ12(2,nfglevels_actual))
       if (associated(index_dust_coarse  )) allocate(sorted_arrQ13(2,nfglevels_actual))
+      if (associated(index_unspc_fine   )) allocate(sorted_arrQ14(2,nfglevels_actual))
 
       call mpas_log_write('min lon $r max lon $r min lat $r max lat $r',realArgs=(/minval(lonPoints),maxval(lonPoints),minval(latPoints),maxval(latPoints)/))
       do iCell=1,nCells
@@ -7306,6 +7511,7 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_smoke_fine  ) ) sorted_arrQ11(:,:) = -999.0
          if (associated(index_dust_fine   ) ) sorted_arrQ12(:,:) = -999.0
          if (associated(index_dust_coarse ) ) sorted_arrQ13(:,:) = -999.0
+         if (associated(index_unspc_fine  ) ) sorted_arrQ14(:,:) = -999.0
          scalars(index_nwfa,:,iCell) = 0._RKIND
          scalars(index_nifa,:,iCell) = 0._RKIND
          scalars(index_qc,:,iCell) = 0._RKIND
@@ -7328,6 +7534,9 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_dust_coarse    )) then
              if (index_dust_coarse > 0  ) scalars(index_dust_coarse,:,iCell) = 0._RKIND
          endif
+         if (associated(index_unspc_fine     )) then
+             if (index_unspc_fine > 0   ) scalars(index_unspc_fine,:,iCell) = 0._RKIND
+         endif
          do k = 1, nfglevels_actual
             sorted_arrQ1(1,k) = z_fg(k,iCell)
             sorted_arrQ2(1,k) = z_fg(k,iCell)
@@ -7343,6 +7552,7 @@ call mpas_log_write('Done with soil consistency check')
             if (associated(index_smoke_fine  ) ) sorted_arrQ11(1,k) = z_fg(k,iCell)
             if (associated(index_dust_fine   ) ) sorted_arrQ12(1,k) = z_fg(k,iCell)
             if (associated(index_dust_coarse ) ) sorted_arrQ13(1,k) = z_fg(k,iCell)
+            if (associated(index_unspc_fine  ) ) sorted_arrQ14(1,k) = z_fg(k,iCell)
             if (vert_level(k) == 200100.0) then
                 sorted_arrQ1(1,k) = 99999.0
                 sorted_arrQ2(1,k) = 99999.0
@@ -7358,6 +7568,7 @@ call mpas_log_write('Done with soil consistency check')
                 if (associated(index_smoke_fine  ) ) sorted_arrQ11(1,k) = 99999.0
                 if (associated(index_dust_fine   ) ) sorted_arrQ12(1,k) = 99999.0
                 if (associated(index_dust_coarse ) ) sorted_arrQ13(1,k) = 99999.0
+                if (associated(index_unspc_fine  ) ) sorted_arrQ14(1,k) = 99999.0
             endif
             sorted_arrQ1(2,k) = max(0._RKIND,qc_fg(k,iCell))
             sorted_arrQ2(2,k) = max(0._RKIND,qr_fg(k,iCell))
@@ -7371,8 +7582,29 @@ call mpas_log_write('Done with soil consistency check')
             sorted_arrQ10(2,k) = max(0._RKIND,qnifa_fg(k,iCell))
 ! Chemistry
             if (associated(smoke_fine_fg  ) ) sorted_arrQ11(2,k) = max(0._RKIND,smoke_fine_fg(k,iCell))
+            if (associated(sulphate_fg    ) ) sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,sulphate_fg(k,iCell))
+            if (associated(om_ho_fg       ) ) sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,om_ho_fg(k,iCell))
+            if (associated(om_hi_fg       ) ) sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,om_hi_fg(k,iCell))
+            if (associated(bc_ho_fg       ) ) sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,bc_ho_fg(k,iCell))
+            if (associated(bc_hi_fg       ) ) sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,bc_hi_fg(k,iCell))
             if (associated(dust_fine_fg   ) ) sorted_arrQ12(2,k) = max(0._RKIND,dust_fine_fg(k,iCell))
             if (associated(dust_coarse_fg ) ) sorted_arrQ13(2,k) = max(0._RKIND,dust_coarse_fg(k,iCell))
+            if (associated(dust1_fg) .and. associated(dust2_fg)) then
+               sorted_arrQ12(2,k) = max(0._RKIND, dust1_fg(k,iCell) + 0.286_RKIND * dust2_fg(k,iCell))
+            endif
+            if (associated(dust2_fg) .and. associated(dust3_fg) .and. &
+                associated(dust4_fg) .and. associated(dust5_fg)) then
+               sorted_arrQ13(2,k) = max(0._RKIND, 0.714_RKIND * dust2_fg(k,iCell) + &
+                                                  dust3_fg(k,iCell) + &
+                                                  dust4_fg(k,iCell) + &
+                                                  dust5_fg(k,iCell))
+            endif
+            if (associated(unspc_fine_fg  ) ) sorted_arrQ14(2,k) = max(0._RKIND,unspc_fine_fg(k,iCell))
          end do
 
          call mpas_quicksort(nfglevels_actual, sorted_arrQ1)
@@ -7389,6 +7621,7 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_smoke_fine   ) )  call mpas_quicksort(nfglevels_actual, sorted_arrQ11)
          if (associated(index_dust_fine    ) )  call mpas_quicksort(nfglevels_actual, sorted_arrQ12)
          if (associated(index_dust_coarse  ) )  call mpas_quicksort(nfglevels_actual, sorted_arrQ13)
+         if (associated(index_unspc_fine   ) )  call mpas_quicksort(nfglevels_actual, sorted_arrQ14)
 
          do k = nVertLevels, 1, -1
             target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
@@ -7424,6 +7657,10 @@ call mpas_log_write('Done with soil consistency check')
             if ( associated(index_dust_coarse )) then
                if ( index_dust_coarse > 0 ) scalars(index_dust_coarse,k,iCell) = conv_aer_kg2ug * vertical_interp(target_z, nfglevels_actual-1, &
                                         sorted_arrQ13(:,1:nfglevels_actual-1), order=1, extrap=0)
+            endif
+            if ( associated(index_unspc_fine )) then
+               if ( index_unspc_fine > 0  ) scalars(index_unspc_fine,k,iCell) = conv_aer_kg2ug * vertical_interp(target_z, nfglevels_actual-1, &
+                                        sorted_arrQ14(:,1:nfglevels_actual-1), order=1, extrap=0)
             endif
          end do
 
@@ -7530,6 +7767,7 @@ call mpas_log_write('Done with soil consistency check')
       if (associated(index_smoke_fine  )) deallocate(sorted_arrQ11)
       if (associated(index_dust_fine   )) deallocate(sorted_arrQ12)
       if (associated(index_dust_coarse )) deallocate(sorted_arrQ13)
+      if (associated(index_unspc_fine  )) deallocate(sorted_arrQ14)
 
       ! Diagnose the water vapor mixing ratios:
       global_sh_min = 0._RKIND
@@ -7857,7 +8095,7 @@ call mpas_log_write('Done with soil consistency check')
       integer, pointer :: index_qc => null(), index_qr => null(), index_qi => null(), index_qs => null(), index_qg => null()
       integer, pointer :: index_nc => null(), index_ni => null(), index_nr => null(), index_ns => null(), index_ng => null()
 ! Chemistry
-      integer, pointer :: index_smoke_fine => null(), index_dust_fine => null(), index_dust_coarse => null()
+      integer, pointer :: index_smoke_fine => null(), index_dust_fine => null(), index_dust_coarse => null(), index_unspc_fine => null()
 
 
 
@@ -7870,7 +8108,7 @@ call mpas_log_write('Done with soil consistency check')
       real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ1,sorted_arrQ2,sorted_arrQ3,sorted_arrQ4,sorted_arrQ5,sorted_arrQ6,sorted_arrQ7,sorted_arrQ8
       real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ9,sorted_arrQ10
 ! Chemistry
-      real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ11,sorted_arrQ12,sorted_arrQ13
+      real (kind=RKIND), dimension(:,:), pointer :: sorted_arrQ11,sorted_arrQ12,sorted_arrQ13,sorted_arrQ14
 
       integer :: sfc_k
 
@@ -7900,7 +8138,7 @@ call mpas_log_write('Done with soil consistency check')
       real (kind=RKIND), pointer :: config_coef_3rd_order
 
       character (len=StrKIND), pointer :: config_extrap_airtemp
-      character (len=StrKIND), pointer :: config_smoke_scheme, config_dust_scheme
+      character (len=StrKIND), pointer :: config_smoke_scheme, config_dust_scheme, config_anthro_scheme
       integer :: extrap_airtemp
 
       real (kind=RKIND), dimension(:), pointer :: latCell, lonCell
@@ -7933,7 +8171,9 @@ call mpas_log_write('Done with soil consistency check')
       real (kind=RKIND), dimension(:,:), pointer :: qni_fg
       real (kind=RKIND), dimension(:,:), pointer :: qnr_fg
 ! Chemistry
-      real (kind=RKIND), dimension(:,:), pointer :: smoke_fine_fg, dust_fine_fg, dust_coarse_fg
+      real (kind=RKIND), dimension(:,:), pointer :: smoke_fine_fg, dust_fine_fg, dust_coarse_fg, unspc_fine_fg
+      real (kind=RKIND), dimension(:,:), pointer :: sulphate_fg, om_ho_fg, om_hi_fg, bc_ho_fg, bc_hi_fg
+      real (kind=RKIND), dimension(:,:), pointer :: dust1_fg, dust2_fg,dust3_fg, dust4_fg, dust5_fg
 
       real (kind=RKIND), dimension(:,:), pointer :: p_fg
       real (kind=RKIND), dimension(:), pointer :: soilz
@@ -8035,15 +8275,31 @@ call mpas_log_write('Done with soil consistency check')
 ! Chemistry
       call mpas_pool_get_config(configs, 'config_smoke_scheme', config_smoke_scheme)
       call mpas_pool_get_config(configs, 'config_dust_scheme', config_dust_scheme)
+      call mpas_pool_get_config(configs, 'config_anthro_scheme',config_anthro_scheme)
       ! Nullify first: these are only fetched when the scheme is on, and
       ! associated() on an undefined pointer is undefined behaviour.
-      nullify(smoke_fine_fg, dust_fine_fg, dust_coarse_fg)
+      nullify(smoke_fine_fg, dust_fine_fg, dust_coarse_fg, unspc_fine_fg)
+      nullify(sulphate_fg, om_ho_fg, om_hi_fg, bc_ho_fg, bc_hi_fg)
+      nullify(dust1_fg, dust2_fg, dust3_fg, dust4_fg, dust5_fg)
       if ( config_smoke_scheme .ne. 'off' ) then
          call mpas_pool_get_array(fg, 'smoke_fine', smoke_fine_fg)
+         call mpas_pool_get_array(fg, 'sulphate', sulphate_fg)
+         call mpas_pool_get_array(fg, 'om_ho', om_ho_fg)
+         call mpas_pool_get_array(fg, 'om_hi', om_hi_fg)
+         call mpas_pool_get_array(fg, 'bc_ho', bc_ho_fg)
+         call mpas_pool_get_array(fg, 'bc_hi', bc_hi_fg)
       endif
       if ( config_dust_scheme .ne. 'off' ) then
          call mpas_pool_get_array(fg, 'dust_fine', dust_fine_fg)
          call mpas_pool_get_array(fg, 'dust_coarse', dust_coarse_fg)
+         call mpas_pool_get_array(fg, 'dust1', dust1_fg)
+         call mpas_pool_get_array(fg, 'dust2', dust2_fg)
+         call mpas_pool_get_array(fg, 'dust3', dust3_fg)
+         call mpas_pool_get_array(fg, 'dust4', dust4_fg)
+         call mpas_pool_get_array(fg, 'dust5', dust5_fg)
+      endif
+      if ( config_anthro_scheme .ne. 'off' ) then
+         call mpas_pool_get_array(fg, 'unspc_fine', unspc_fine_fg)
       endif
 
       call mpas_pool_get_array(fg, 'p', p_fg)
@@ -8072,6 +8328,9 @@ call mpas_log_write('Done with soil consistency check')
       if ( config_dust_scheme .ne. 'off' ) then
          call mpas_pool_get_dimension(lbc_state, 'index_lbc_dust_fine', index_dust_fine)
          call mpas_pool_get_dimension(lbc_state, 'index_lbc_dust_coarse', index_dust_coarse)
+      endif
+      if ( config_anthro_scheme .ne. 'off' ) then
+         call mpas_pool_get_dimension(lbc_state, 'index_lbc_unspc_fine', index_unspc_fine)
       endif
 
       etavs = (1.0_RKIND - 0.252_RKIND) * pii / 2.0_RKIND
@@ -8152,6 +8411,17 @@ call mpas_log_write('Done with soil consistency check')
              trim(field % field) == 'PRESSURE'.or. &
 ! Chemistry
              trim(field % field) == 'SMKF' .or. &
+             trim(field % field) == 'SULPH' .or. &
+             trim(field % field) == 'OMHO' .or. &
+             trim(field % field) == 'OMHI' .or. &
+             trim(field % field) == 'BCHO' .or. &
+             trim(field % field) == 'BCHI' .or. &
+             trim(field % field) == 'UNSF' .or. &
+             trim(field % field) == 'DUST1' .or. &
+             trim(field % field) == 'DUST2' .or. &
+             trim(field % field) == 'DUST3' .or. &
+             trim(field % field) == 'DUST4' .or. &
+             trim(field % field) == 'DUST5' .or. &
              trim(field % field) == 'DSTF' .or. &
              trim(field % field) == 'DSTC') then
 
@@ -8383,6 +8653,51 @@ call mpas_log_write('Done with soil consistency check')
                 call mpas_pool_get_array(fg, 'smoke_fine', destField2d)
                 ndims = 2
               endif
+            else if (trim(field % field) == 'SULPH' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating SULPH at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'sulphate', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'OMHO' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating OMHO at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'om_ho', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'OMHI' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating OMHI at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'om_hi', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'BCHO' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating BCHO at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'bc_ho', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'BCHI' ) then
+              if ( config_smoke_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating BCHI at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'bc_hi', destField2d)
+                ndims = 2
+              endif
             else if (trim(field % field) == 'DSTF' ) then
               if (config_dust_scheme .ne. 'off' ) then
                 call mpas_log_write('Interpolating DSTF at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
@@ -8399,6 +8714,60 @@ call mpas_log_write('Done with soil consistency check')
                 latPoints => latCell
                 lonPoints => lonCell
                 call mpas_pool_get_array(fg, 'dust_coarse', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST1' ) then
+              if (config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST1 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust1', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST2' ) then
+              if (config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST2 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust2', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST3' ) then
+              if (config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST3 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust3', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST4' ) then
+              if (config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST4 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust4', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'DUST5' ) then
+              if (config_dust_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating DUST5 at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'dust5', destField2d)
+                ndims = 2
+              endif
+            else if (trim(field % field) == 'UNSF' ) then
+              if (config_anthro_scheme .ne. 'off' ) then
+                call mpas_log_write('Interpolating UNSF at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+                nInterpPoints = nCells
+                latPoints => latCell
+                lonPoints => lonCell
+                call mpas_pool_get_array(fg, 'unspc_fine', destField2d)
                 ndims = 2
               endif
             end if
@@ -8551,6 +8920,7 @@ call mpas_log_write('Done with soil consistency check')
       if (associated(index_smoke_fine  )) allocate(sorted_arrQ11(2,nfglevels_actual))
       if (associated(index_dust_fine   )) allocate(sorted_arrQ12(2,nfglevels_actual))
       if (associated(index_dust_coarse )) allocate(sorted_arrQ13(2,nfglevels_actual))
+      if (associated(index_unspc_fine  )) allocate(sorted_arrQ14(2,nfglevels_actual))
 
       do iCell=1,nCells
 
@@ -8623,6 +8993,7 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_smoke_fine  )) sorted_arrQ11(:,:) = -999.0
          if (associated(index_dust_fine   )) sorted_arrQ12(:,:) = -999.0
          if (associated(index_dust_coarse )) sorted_arrQ13(:,:) = -999.0
+         if (associated(index_unspc_fine  )) sorted_arrQ14(:,:) = -999.0
          if (associated(index_nwfa)) then
             if (index_nwfa > 0) scalars(index_nwfa,:,iCell) = 0._RKIND
          end if
@@ -8669,6 +9040,9 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_dust_coarse  )) then
             if (index_dust_coarse > 0  )  scalars(index_dust_coarse,:,iCell) = 0._RKIND
          endif
+         if (associated(index_unspc_fine   )) then
+            if (index_unspc_fine > 0   )  scalars(index_unspc_fine,:,iCell) = 0._RKIND
+         endif
 
          do k = 1, nfglevels_actual
             sorted_arrQ1(1,k) = z_fg(k,iCell)
@@ -8685,6 +9059,7 @@ call mpas_log_write('Done with soil consistency check')
            if (associated(index_smoke_fine  )) sorted_arrQ11(1,k) = z_fg(k,iCell)
            if (associated(index_dust_fine   )) sorted_arrQ12(1,k) = z_fg(k,iCell)
            if (associated(index_dust_coarse )) sorted_arrQ13(1,k) = z_fg(k,iCell)
+           if (associated(index_unspc_fine  )) sorted_arrQ14(1,k) = z_fg(k,iCell)
             if (vert_level(k) == 200100.0) then
                 sorted_arrQ1(1,k) = 99999.0
                 sorted_arrQ2(1,k) = 99999.0
@@ -8700,6 +9075,7 @@ call mpas_log_write('Done with soil consistency check')
                 if (associated(index_smoke_fine  )) sorted_arrQ11(1,k) = 99999.0
                 if (associated(index_dust_fine   )) sorted_arrQ12(1,k) = 99999.0
                 if (associated(index_dust_coarse )) sorted_arrQ13(1,k) = 99999.0
+                if (associated(index_unspc_fine  )) sorted_arrQ14(1,k) = 99999.0
              endif
             sorted_arrQ1(2,k) = max(0._RKIND,qc_fg(k,iCell))
             sorted_arrQ2(2,k) = max(0._RKIND,qr_fg(k,iCell))
@@ -8713,8 +9089,29 @@ call mpas_log_write('Done with soil consistency check')
             sorted_arrQ10(2,k) = max(0._RKIND,qnifa_fg(k,iCell))
 ! Chemistry
             if (associated(smoke_fine_fg  ))sorted_arrq11(2,k) = max(0._rkind,smoke_fine_fg(k,icell))
+            if (associated(sulphate_fg    ))sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,sulphate_fg(k,iCell))
+            if (associated(om_ho_fg       ))sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,om_ho_fg(k,iCell))
+            if (associated(om_hi_fg       ))sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,om_hi_fg(k,iCell))
+            if (associated(bc_ho_fg       ))sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,bc_ho_fg(k,iCell))
+            if (associated(bc_hi_fg       ))sorted_arrQ11(2,k) = max(0._RKIND,sorted_arrQ11(2,k)) &
+                                                                  + max(0._RKIND,bc_hi_fg(k,iCell))
             if (associated(dust_fine_fg   ))sorted_arrq12(2,k) = max(0._rkind,dust_fine_fg(k,icell))
             if (associated(dust_coarse_fg ))sorted_arrq13(2,k) = max(0._rkind,dust_coarse_fg(k,icell))
+            if (associated(dust1_fg) .and. associated(dust2_fg)) then
+               sorted_arrQ12(2,k) = max(0._RKIND, dust1_fg(k,iCell) + 0.286_RKIND * dust2_fg(k,iCell))
+            endif
+            if (associated(dust2_fg) .and. associated(dust3_fg) .and. &
+                associated(dust4_fg) .and. associated(dust5_fg)) then
+               sorted_arrQ13(2,k) = max(0._RKIND, 0.714_RKIND * dust2_fg(k,iCell) + &
+                                                  dust3_fg(k,iCell) + &
+                                                  dust4_fg(k,iCell) + &
+                                                  dust5_fg(k,iCell))
+            endif
+            if (associated(unspc_fine_fg  ))sorted_arrq14(2,k) = max(0._rkind,unspc_fine_fg(k,icell))
          end do
 
          call mpas_quicksort(nfglevels_actual, sorted_arrQ1)
@@ -8731,6 +9128,7 @@ call mpas_log_write('Done with soil consistency check')
          if (associated(index_smoke_fine  ))        call mpas_quicksort(nfglevels_actual, sorted_arrQ11)
          if (associated(index_dust_fine   ))        call mpas_quicksort(nfglevels_actual, sorted_arrQ12)
          if (associated(index_dust_coarse ))        call mpas_quicksort(nfglevels_actual, sorted_arrQ13)
+         if (associated(index_unspc_fine  ))        call mpas_quicksort(nfglevels_actual, sorted_arrQ14)
          do k = nVertLevels, 1, -1
             target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
             if (associated(index_nwfa)) then
@@ -8786,6 +9184,10 @@ call mpas_log_write('Done with soil consistency check')
                if ( index_dust_coarse > 0) scalars(index_dust_coarse,k,iCell) = conv_aer_kg2ug * vertical_interp(target_z, nfglevels_actual-1, &
                                         sorted_arrQ13(:,1:nfglevels_actual-1), order=1, extrap=0)
             endif
+            if ( associated(index_unspc_fine )) then
+               if ( index_unspc_fine > 0) scalars(index_unspc_fine,k,iCell) = conv_aer_kg2ug * vertical_interp(target_z, nfglevels_actual-1, &
+                                        sorted_arrQ14(:,1:nfglevels_actual-1), order=1, extrap=0)
+            endif
             if (target_z < z_fg(1,iCell) .and. k < nVertLevels) then
                 if (associated(index_nwfa)) then
                    if (index_nwfa > 0) scalars(index_nwfa,k,iCell) = scalars(index_nwfa,k+1,iCell)
@@ -8832,6 +9234,9 @@ call mpas_log_write('Done with soil consistency check')
                 endif
                 if ( associated(index_dust_coarse )) then
                    if (index_dust_coarse > 0  ) scalars(index_dust_coarse,k,iCell) = scalars(index_dust_coarse,k+1,iCell)
+                endif
+                if ( associated(index_unspc_fine )) then
+                   if (index_unspc_fine > 0   ) scalars(index_unspc_fine,k,iCell) = scalars(index_unspc_fine,k+1,iCell)
                 endif
             endif
          end do
@@ -8881,6 +9286,7 @@ call mpas_log_write('Done with soil consistency check')
       if (associated(index_smoke_fine  )) deallocate(sorted_arrQ11)
       if (associated(index_dust_fine   )) deallocate(sorted_arrQ12)
       if (associated(index_dust_coarse )) deallocate(sorted_arrQ13)
+      if (associated(index_unspc_fine  )) deallocate(sorted_arrQ14)
 
       ! Diagnose the water vapor mixing ratios:
       global_sh_min = 0._RKIND
@@ -9799,6 +10205,838 @@ call mpas_log_write('Done with soil consistency check')
    end function atm_get_sounding_2
 
 !-----------
+
+   !-----------------------------------------------------------------------
+   !  routine init_atm_case_fdda
+   !
+   !> \brief Computes theta_fdda, qv_fdda, u_fdda, v_fdda fields for FDDA nudging 
+   !> \author Michael Duda, May Wong
+   !> \date   2025-07-30 
+   !> \details
+   !>  This routine is similar to the init_atm_case_lbc routine in that it reads
+   !>  atmospheric fields from "intermediate" files and horizontally and vertically
+   !>  interpolates them to an MPAS mesh.However, it also includes the reconstructed
+   !>  wind fields as originally in the FDDA nudging code. This routine is responsible for
+   !>  producing only those fields that are needed for FDDA nudging. 
+   !
+   !-----------------------------------------------------------------------
+   subroutine init_atm_case_fdda(timestamp, block, mesh, nCells, nEdges, nVertLevels, fg, state, diag, fdda_state, dims, configs)
+
+      use mpas_dmpar, only : mpas_dmpar_min_real, mpas_dmpar_max_real
+      use init_atm_read_met, only : met_data, read_met_init, read_met_close, read_next_met_field
+      use init_atm_llxy, only : proj_info, map_init, map_set, latlon_to_ij, PROJ_LATLON, PROJ_GAUSS, DEG_PER_RAD
+      use init_atm_hinterp, only : interp_sequence, FOUR_POINT, SIXTEEN_POINT, W_AVERAGE4, SEARCH
+      use mpas_hash, only : hashtable, mpas_hash_init, mpas_hash_destroy, mpas_hash_search, mpas_hash_size, mpas_hash_insert
+
+      implicit none
+
+      character(len=*), intent(in) :: timestamp
+      type (block_type), intent(inout), target :: block
+      type (mpas_pool_type), intent(inout) :: mesh
+      integer, intent(in) :: nCells
+      integer, intent(in) :: nEdges
+      integer, intent(in) :: nVertLevels
+      type (mpas_pool_type), intent(inout) :: fg
+      type (mpas_pool_type), intent(inout) :: state
+      type (mpas_pool_type), intent(inout) :: diag
+      type (mpas_pool_type), intent(inout):: fdda_state
+      type (mpas_pool_type), intent(inout):: dims
+      type (mpas_pool_type), intent(inout):: configs
+
+      type (parallel_info), pointer :: parinfo
+      type (dm_info), pointer :: dminfo
+
+      real (kind=RKIND), parameter :: t0b = 250.0
+
+      type (met_data) :: field
+      type (proj_info) :: proj
+
+      real (kind=RKIND), dimension(:), pointer :: dzu, fzm, fzp
+      real (kind=RKIND), dimension(:), pointer :: vert_level, latPoints, lonPoints
+      real (kind=RKIND), dimension(:,:), pointer :: zgrid, zz
+      real (kind=RKIND), dimension(:,:), pointer :: pressure, ppb, pb, rho_zz, rb, rr, tb, rtb, p, pp, t, rt
+      real (kind=RKIND), dimension(:), pointer :: destField1d
+      real (kind=RKIND), dimension(:,:), pointer :: destField2d
+      real (kind=RKIND), dimension(:,:,:), pointer :: zb, zb3
+      real (kind=RKIND), dimension(:,:,:), pointer :: scalars
+
+      real (kind=RKIND) :: target_z
+      integer :: iCell, iEdge, i, k, nVertLevelsP1
+      integer, pointer :: nCellsSolve
+      integer :: nInterpPoints, ndims
+
+      integer :: nfglevels_actual
+      integer, pointer :: index_qv
+
+      integer, dimension(5) :: interp_list
+      real (kind=RKIND) :: msgval
+
+      integer, dimension(:), pointer :: nEdgesOnCell
+      integer, dimension(:,:), pointer :: cellsOnEdge, edgesOnCell
+      real (kind=RKIND), dimension(:,:), pointer :: sorted_arr
+
+      integer :: sfc_k
+
+      integer :: it
+      real (kind=RKIND) :: p_check
+
+      integer :: istatus
+
+      real (kind=RKIND), allocatable, dimension(:,:) :: rslab
+
+      real (kind=RKIND) :: flux
+      real (kind=RKIND) :: lat, lon, x, y
+
+      real (kind=RKIND) :: p0
+
+      real (kind=RKIND) :: etavs, ztemp
+
+      real (kind=RKIND) :: rs, rcv
+
+      !  calculation of the water vapor mixing ratio:
+      real (kind=RKIND) :: sh_max,sh_min,global_sh_max,global_sh_min
+
+      character (len=StrKIND), pointer :: config_met_prefix
+      logical, pointer :: config_use_spechumd
+      integer, pointer :: config_nfglevels
+      integer, pointer :: config_theta_adv_order
+      real (kind=RKIND), pointer :: config_coef_3rd_order
+
+      character (len=StrKIND), pointer :: config_extrap_airtemp
+      integer :: extrap_airtemp
+
+      real (kind=RKIND), dimension(:), pointer :: latCell, lonCell
+      real (kind=RKIND), dimension(:), pointer :: latEdge, lonEdge
+      real (kind=RKIND), dimension(:), pointer :: angleEdge
+
+      real (kind=RKIND), dimension(:,:), pointer :: u
+      real (kind=RKIND), dimension(:,:), pointer :: w
+      real (kind=RKIND), dimension(:,:), pointer :: theta
+      real (kind=RKIND), dimension(:,:), pointer :: rho
+      real (kind=RKIND), dimension(:,:), pointer :: relhum
+      real (kind=RKIND), dimension(:,:), pointer :: spechum
+      real (kind=RKIND), dimension(:,:), pointer :: ru
+      real (kind=RKIND), dimension(:,:), pointer :: rw
+
+      real (kind=RKIND), dimension(:,:), pointer :: uReconstructX
+      real (kind=RKIND), dimension(:,:), pointer :: uReconstructY
+      real (kind=RKIND), dimension(:,:), pointer :: uReconstructZ
+      real (kind=RKIND), dimension(:,:), pointer :: uReconstructZonal
+      real (kind=RKIND), dimension(:,:), pointer :: uReconstructMeridional
+      real (kind=RKIND), dimension(:,:), pointer :: u_fg
+      real (kind=RKIND), dimension(:,:), pointer :: v_fg
+      real (kind=RKIND), dimension(:,:), pointer :: z_fg
+      real (kind=RKIND), dimension(:,:), pointer :: t_fg
+      real (kind=RKIND), dimension(:,:), pointer :: rh_fg
+      real (kind=RKIND), dimension(:,:), pointer :: sh_fg
+      real (kind=RKIND), dimension(:,:), pointer :: p_fg
+      real (kind=RKIND), dimension(:), pointer :: soilz
+
+      type (hashtable), allocatable :: level_hash
+      logical :: too_many_fg_levs
+      integer :: level_value
+
+      character (len=StrKIND) :: errstring
+
+      real (kind=RKIND) :: max_zgrid_local, max_zgrid_global
+
+
+      call mpas_log_write('Interpolating FDDA input fields at time '//trim(timestamp))
+
+      call mpas_pool_get_config(configs, 'config_met_prefix', config_met_prefix)
+      call mpas_pool_get_config(configs, 'config_use_spechumd', config_use_spechumd)
+      call mpas_pool_get_config(configs, 'config_nfglevels', config_nfglevels)
+      call mpas_pool_get_config(configs, 'config_theta_adv_order', config_theta_adv_order)
+      call mpas_pool_get_config(configs, 'config_coef_3rd_order', config_coef_3rd_order)
+
+      call mpas_pool_get_config(configs, 'config_extrap_airtemp', config_extrap_airtemp)
+      if (trim(config_extrap_airtemp) == 'constant') then
+         extrap_airtemp = 0
+      else if (trim(config_extrap_airtemp) == 'linear') then
+         extrap_airtemp = 1
+      else if (trim(config_extrap_airtemp) == 'lapse-rate') then
+         extrap_airtemp = 2
+      else
+          call mpas_log_write('*************************************************************', messageType=MPAS_LOG_ERR)
+          call mpas_log_write('* Invalid value for namelist variable config_extrap_airtemp *', messageType=MPAS_LOG_ERR)
+          call mpas_log_write('*************************************************************', messageType=MPAS_LOG_CRIT)
+      end if
+      call mpas_log_write("Using option '" // trim(config_extrap_airtemp) // "' for vertical extrapolation of temperature")
+
+      dminfo => block % domain % dminfo
+
+      call mpas_pool_get_array(mesh, 'nEdgesOnCell', nEdgesOnCell)
+      call mpas_pool_get_array(mesh, 'edgesOnCell', edgesOnCell)
+      call mpas_pool_get_array(mesh, 'cellsOnEdge', cellsOnEdge)
+      call mpas_pool_get_array(mesh, 'angleEdge', angleEdge)
+
+      call mpas_pool_get_array(mesh, 'zb', zb)
+      call mpas_pool_get_array(mesh, 'zb3', zb3)
+
+      call mpas_pool_get_array(mesh, 'zgrid', zgrid)
+      call mpas_pool_get_array(mesh, 'dzu', dzu)
+      call mpas_pool_get_array(mesh, 'fzm', fzm)
+      call mpas_pool_get_array(mesh, 'fzp', fzp)
+      call mpas_pool_get_array(mesh, 'zz', zz)
+
+      call mpas_pool_get_array(diag, 'exner_base', pb)
+      call mpas_pool_get_array(diag, 'rho_base', rb)
+      call mpas_pool_get_array(diag, 'theta_base', tb)
+      call mpas_pool_get_array(diag, 'rtheta_base', rtb)
+      call mpas_pool_get_array(diag, 'exner', p)
+      call mpas_pool_get_array(diag, 'pressure_base', ppb)
+      call mpas_pool_get_array(diag, 'pressure_p', pp)
+      call mpas_pool_get_array(diag, 'pressure', pressure)
+      call mpas_pool_get_array(diag, 'relhum', relhum)
+      call mpas_pool_get_array(diag, 'spechum', spechum)
+      call mpas_pool_get_array(diag, 'ru', ru)
+      call mpas_pool_get_array(diag, 'rw', rw)
+
+      call mpas_pool_get_array(state, 'rho_zz', rho_zz)
+      call mpas_pool_get_array(diag, 'rho_p', rr)
+      call mpas_pool_get_array(state, 'theta_m', t)
+      call mpas_pool_get_array(diag, 'rtheta_p', rt)
+      call mpas_pool_get_array(fdda_state, 'scalars_fdda', scalars)
+      call mpas_pool_get_array(fdda_state, 'uEdge_fdda', u)
+      call mpas_pool_get_array(fdda_state, 'theta_fdda', theta)
+      call mpas_pool_get_array(fdda_state, 'rho_fdda', rho)
+      call mpas_pool_get_array(fdda_state, 'uReconstructX_fdda', uReconstructX)
+      call mpas_pool_get_array(fdda_state, 'uReconstructY_fdda', uReconstructY)
+      call mpas_pool_get_array(fdda_state, 'uReconstructZ_fdda', uReconstructZ)
+      call mpas_pool_get_array(fdda_state, 'u_fdda', uReconstructZonal)
+      call mpas_pool_get_array(fdda_state, 'v_fdda', uReconstructMeridional)
+
+      call mpas_pool_get_array(mesh, 'latCell', latCell)
+      call mpas_pool_get_array(mesh, 'lonCell', lonCell)
+      call mpas_pool_get_array(mesh, 'latEdge', latEdge)
+      call mpas_pool_get_array(mesh, 'lonEdge', lonEdge)
+
+      call mpas_pool_get_array(fg, 'u', u_fg)
+      call mpas_pool_get_array(fg, 'v', v_fg)
+      call mpas_pool_get_array(fg, 'z', z_fg)
+      call mpas_pool_get_array(fg, 't', t_fg)
+      call mpas_pool_get_array(fg, 'rh', rh_fg)
+      call mpas_pool_get_array(fg, 'sh', sh_fg)
+      call mpas_pool_get_array(fg, 'p', p_fg)
+
+      call mpas_pool_get_dimension(dims, 'nCellsSolve', nCellsSolve)
+      nVertLevelsP1 = nVertLevels + 1
+
+      call mpas_pool_get_dimension(state, 'index_qv', index_qv)
+
+      etavs = (1.0_RKIND - 0.252_RKIND) * pii / 2.0_RKIND
+      rcv = rgas / (cp - rgas)
+      p0 = 1.0e+05_RKIND
+
+      scalars(:,:,:) = 0.0_RKIND
+
+      !
+      ! Check that we have what looks like a valid zgrid field. If the max value for zgrid is zero,
+      ! the input file likely does not contain vertical grid information.
+      !
+      max_zgrid_local = maxval(zgrid(:,1:nCellsSolve))
+      call mpas_dmpar_max_real(dminfo, max_zgrid_local, max_zgrid_global)
+      if (max_zgrid_global == 0.0_RKIND) then
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('The maximum value of the zgrid field is 0. Please ensure that the ''input'' stream ', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('contains valid vertical grid information.', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_CRIT)
+      end if
+
+
+      !
+      ! Horizontally interpolate meteorological data
+      !
+      allocate(vert_level(config_nfglevels))
+      vert_level(:) = -1.0
+
+      ! adding a check that the timestamp is actually of length >= 13
+      if ( len(trim(timestamp)) < 13 ) then
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('init_atm_case_fdda: Error in reading timestamp for processing meteorological data files', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_CRIT)
+      end if
+
+      call read_met_init(trim(config_met_prefix), .false., timestamp(1:13), istatus)
+
+      if (istatus /= 0) then
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('Error opening initial meteorological data file '//trim(config_met_prefix)//':'//timestamp(1:13), &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('********************************************************************************', &
+                             messageType=MPAS_LOG_CRIT)
+      end if
+
+      allocate(level_hash)
+      call mpas_hash_init(level_hash)
+      too_many_fg_levs = .false.
+
+      call read_next_met_field(field, istatus)
+
+      do while (istatus == 0)
+
+         interp_list(1) = FOUR_POINT
+         interp_list(2) = SEARCH
+         interp_list(3) = 0
+
+         msgval = -1.e30
+
+         if (trim(field % field) == 'UU' .or. &
+             trim(field % field) == 'VV' .or. &
+             trim(field % field) == 'TT' .or. &
+             trim(field % field) == 'RH' .or. &
+             trim(field % field) == 'SPECHUMD' .or. &
+             trim(field % field) == 'GHT' .or. &
+             trim(field % field) == 'SOILHGT' .or. &
+             trim(field % field) == 'PRES' .or. &
+             trim(field % field) == 'PRESSURE') then
+
+            if (trim(field % field) /= 'SOILHGT') then
+
+               ! Since the hash table can only store integers, transfer the bit pattern from
+               ! the real-valued xlvl into an integer; that the result is not an integer version
+               ! of the level is not important, since we only want to test uniqueness of levels
+               level_value = transfer(field % xlvl, level_value)
+               if (.not. mpas_hash_search(level_hash, level_value)) then
+                  call mpas_hash_insert(level_hash, level_value)
+                  if (mpas_hash_size(level_hash) > config_nfglevels) then
+                     too_many_fg_levs = .true.
+                  end if
+               end if
+
+               !
+               ! In case we have more than config_nfglevels levels, just keep cycling through
+               ! the remaining fields in the intermediate file for the purpose of counting how
+               ! many unique levels are found using the code above
+               !
+               if (too_many_fg_levs) then
+                  call read_next_met_field(field, istatus)
+                  cycle
+               end if
+
+               do k=1,config_nfglevels
+                  if (vert_level(k) == field % xlvl .or. vert_level(k) == -1.0) exit
+               end do
+               if (vert_level(k) == -1.0) vert_level(k) = field % xlvl
+            else
+               k = 1
+            end if
+
+            !
+            ! Set up projection
+            !
+            call map_init(proj)
+
+            if (field % iproj == PROJ_LATLON) then
+               call map_set(PROJ_LATLON, proj, &
+                            latinc = real(field % deltalat,RKIND), &
+                            loninc = real(field % deltalon,RKIND), &
+                            knowni = 1.0_RKIND, &
+                            knownj = 1.0_RKIND, &
+                            lat1 = real(field % startlat,RKIND), &
+                            lon1 = real(field % startlon,RKIND))
+            else if (field % iproj == PROJ_GAUSS) then
+               call map_set(PROJ_GAUSS, proj, &
+                            nlat = nint(field % deltalat), &
+                            loninc = 360.0_RKIND / real(field % nx,RKIND), &
+                            lat1 = real(field % startlat,RKIND), &
+                            lon1 = real(field % startlon,RKIND))
+            end if
+
+
+            !
+            ! Horizontally interpolate the field at level k
+            !
+            if (trim(field % field) == 'UU') then
+               call mpas_log_write('Interpolating U at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nEdges
+               latPoints => latEdge
+               lonPoints => lonEdge
+               call mpas_pool_get_array(fg, 'u', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'VV') then
+               call mpas_log_write('Interpolating V at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nEdges
+               latPoints => latEdge
+               lonPoints => lonEdge
+               call mpas_pool_get_array(fg, 'v', destField2d)
+               ndims = 2
+           else if (trim(field % field) == 'TT') then
+               call mpas_log_write('Interpolating TT at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 't', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'RH') then
+               call mpas_log_write('Interpolating RH at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'rh', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'SPECHUMD') then
+               call mpas_log_write('Interpolating SPECHUMD at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'sh', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'GHT') then
+               call mpas_log_write('Interpolating GHT at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'z', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'PRES') then
+               call mpas_log_write('Interpolating PRES at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'p', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'PRESSURE') then
+               call mpas_log_write('Interpolating PRESSURE at $i $r', intArgs=(/k/), realArgs=(/vert_level(k)/))
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'p', destField2d)
+               ndims = 2
+            else if (trim(field % field) == 'SOILHGT') then
+               call mpas_log_write('Interpolating SOILHGT')
+               nInterpPoints = nCells
+               latPoints => latCell
+               lonPoints => lonCell
+               call mpas_pool_get_array(fg, 'soilz', destField1d)
+               ndims = 1
+            end if
+
+            allocate(rslab(-2:field % nx+3, field % ny))
+            rslab(1:field % nx, 1:field % ny) = field % slab(1:field % nx, 1:field % ny)
+            rslab(0, 1:field % ny)  = field % slab(field % nx, 1:field % ny)
+            rslab(-1, 1:field % ny) = field % slab(field % nx-1, 1:field % ny)
+            rslab(-2, 1:field % ny) = field % slab(field % nx-2, 1:field % ny)
+            rslab(field % nx+1, 1:field % ny) = field % slab(1, 1:field % ny)
+            rslab(field % nx+2, 1:field % ny) = field % slab(2, 1:field % ny)
+            rslab(field % nx+3, 1:field % ny) = field % slab(3, 1:field % ny)
+
+            do i=1,nInterpPoints
+               lat = latPoints(i)*DEG_PER_RAD
+               lon = lonPoints(i)*DEG_PER_RAD
+               call latlon_to_ij(proj, lat, lon, x, y)
+               if (x < 0.5) then
+                  lon = lon + 360.0
+                  call latlon_to_ij(proj, lat, lon, x, y)
+               else if (x >= real(field%nx)+0.5) then
+                  lon = lon - 360.0
+                  call latlon_to_ij(proj, lat, lon, x, y)
+               end if
+               if (y < 0.5) then
+                  y = 1.0
+               else if (y >= real(field%ny)+0.5) then
+                  y = real(field%ny)
+               end if
+               if (ndims == 1) then
+                  destField1d(i) = interp_sequence(x, y, 1, rslab, -2, field%nx + 3, 1, field%ny, 1, 1, msgval, interp_list, 1)
+               else if (ndims == 2) then
+                  destField2d(k,i) = interp_sequence(x, y, 1, rslab, -2, field%nx + 3, 1, field%ny, 1, 1, msgval, interp_list, 1)
+               end if
+            end do
+
+            deallocate(rslab)
+
+         end if
+
+         deallocate(field % slab)
+         call read_next_met_field(field, istatus)
+      end do
+
+      call read_met_close()
+      level_value = mpas_hash_size(level_hash)
+      call mpas_hash_destroy(level_hash)
+      deallocate(level_hash)
+
+      if (too_many_fg_levs) then
+         write(errstring,'(a,i4)') '       Please increase config_nfglevels to at least ', level_value
+         call mpas_log_write('*******************************************************************', messageType=MPAS_LOG_ERR)
+         call mpas_log_write('Error: The meteorological data file has more than config_nfglevels.', messageType=MPAS_LOG_ERR)
+         call mpas_log_write(trim(errstring),                                                       messageType=MPAS_LOG_ERR)
+         call mpas_log_write('       in the namelist and re-run.',                                  messageType=MPAS_LOG_ERR)
+         call mpas_log_write('*******************************************************************', messageType=MPAS_LOG_CRIT)
+      end if
+
+      !
+      ! Check how many distinct levels we actually found in the meteorological data
+      !
+      do k=1,config_nfglevels
+         if (vert_level(k) == -1.0) exit
+      end do
+      nfglevels_actual = k-1
+      call mpas_log_write('*************************************************')
+      call mpas_log_write('Found $i levels in the first-guess data', intArgs=(/nfglevels_actual/))
+      call mpas_log_write('*************************************************')
+
+
+      !
+      ! For isobaric data, fill in the 3-d pressure field; otherwise, ensure
+      ! that the surface pressure and height fields are filled in
+      !
+      if (minval(p_fg(1:nfglevels_actual,1:nCellsSolve)) == 0.0 .and. &
+          maxval(p_fg(1:nfglevels_actual,1:nCellsSolve)) == 0.0) then
+         call mpas_log_write('Setting pressure field for isobaric data')
+         do k=1,config_nfglevels
+            if (vert_level(k) /= 200100.0) then
+               p_fg(k,:) = vert_level(k)
+            end if
+         end do
+      else
+         call mpas_pool_get_array(fg, 'z', z_fg)
+         call mpas_pool_get_array(fg, 'soilz', soilz)
+         call mpas_log_write('Assuming model-level input data')
+         do k=1,config_nfglevels
+            if (vert_level(k) == 200100.0) then
+               z_fg(k,:) = soilz(:)
+            end if
+         end do
+      end if
+
+
+      !
+      ! Compute normal wind component and store in fg % u
+      !
+      do iEdge=1,nEdges
+         do k=1,nfglevels_actual
+            u_fg(k,iEdge) = cos(angleEdge(iEdge)) * u_fg(k,iEdge) &
+                          + sin(angleEdge(iEdge)) * v_fg(k,iEdge)
+         end do
+      end do
+
+
+      !
+      ! Vertically interpolate meteorological data
+      !
+      allocate(sorted_arr(2,nfglevels_actual))
+
+      do iCell=1,nCells
+
+         ! T
+         sorted_arr(:,:) = -999.0
+         do k = 1, nfglevels_actual
+            sorted_arr(1,k) = z_fg(k,iCell)
+            if (vert_level(k) == 200100.0) sorted_arr(1,k) = 99999.0
+            sorted_arr(2,k) = t_fg(k,iCell)
+         end do
+         call mpas_quicksort(nfglevels_actual, sorted_arr)
+         do k = 1, nVertLevels
+            target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
+            t(k,iCell) = vertical_interp(target_z, nfglevels_actual-1, &
+                                         sorted_arr(:,1:nfglevels_actual-1), order=1, &
+                                         extrap=extrap_airtemp, ierr=istatus)
+            if (istatus /= 0) then
+               write(errstring,'(a,i4,a,i10)') 'Error in interpolation of t(k,iCell) for k=', k, ', iCell=', iCell
+               call mpas_log_write('*****************************************************************', messageType=MPAS_LOG_ERR)
+               call mpas_log_write(trim(errstring),                                                     messageType=MPAS_LOG_ERR)
+               call mpas_log_write('*****************************************************************', messageType=MPAS_LOG_CRIT)
+            end if
+         end do
+
+
+         ! RH
+         sorted_arr(:,:) = -999.0
+         relhum(:,iCell) = 0._RKIND
+         do k = 1, nfglevels_actual
+            sorted_arr(1,k) = z_fg(k,iCell)
+            if (vert_level(k) == 200100.0) sorted_arr(1,k) = 99999.0
+            sorted_arr(2,k) = rh_fg(k,iCell)
+         end do
+         call mpas_quicksort(nfglevels_actual, sorted_arr)
+         do k = nVertLevels, 1, -1
+            target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
+            relhum(k,iCell) = vertical_interp(target_z, nfglevels_actual-1, &
+                                       sorted_arr(:,1:nfglevels_actual-1), order=1, extrap=0)
+            !bugfix-from-v8.3.1 if (target_z < z_fg(1,iCell) .and. k < nVertLevels) relhum(k,iCell) = relhum(k+1,iCell)
+         end do
+
+
+         ! SPECHUM: if first-guess values are negative, set those values to zero before
+         ! vertical interpolation.
+         sorted_arr(:,:) = -999.0
+         spechum(:,iCell) = 0._RKIND
+         do k = 1, nfglevels_actual
+            sorted_arr(1,k) = z_fg(k,iCell)
+            if (vert_level(k) == 200100.0) sorted_arr(1,k) = 99999.0
+            sorted_arr(2,k) = max(0._RKIND,sh_fg(k,iCell))
+         end do
+         call mpas_quicksort(nfglevels_actual, sorted_arr)
+         do k = nVertLevels, 1, -1
+            target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
+            spechum(k,iCell) = vertical_interp(target_z, nfglevels_actual-1, &
+                                        sorted_arr(:,1:nfglevels_actual-1), order=1, extrap=0)
+            !bugfix-from-v8.3.1 if (target_z < z_fg(1,iCell) .and. k < nVertLevels) spechum(k,iCell) = spechum(k+1,iCell)
+         end do
+                                                                                
+
+         ! PRESSURE
+         sorted_arr(:,:) = -999.0
+         do k = 1, nfglevels_actual
+            sorted_arr(1,k) = z_fg(k,iCell)
+            if (vert_level(k) == 200100.0) then
+               sorted_arr(1,k) = 99999.0
+               sfc_k = k
+               p_fg(k,iCell) = 1.0   ! Any value that has valid log is fine...
+            end if
+            sorted_arr(2,k) = log(p_fg(k,iCell))
+         end do
+         call mpas_quicksort(nfglevels_actual, sorted_arr)
+         do k = 1, nVertLevels
+            target_z = 0.5 * (zgrid(k,iCell) + zgrid(k+1,iCell))
+            pressure(k,iCell) = exp(vertical_interp(target_z, nfglevels_actual-1, &
+                                    sorted_arr(:,1:nfglevels_actual-1), order=1, extrap=1))
+         end do
+
+      end do
+
+
+      do iEdge=1,nEdges
+
+         ! U
+         sorted_arr(:,:) = -999.0
+         do k=1,nfglevels_actual
+            sorted_arr(1,k) = 0.5 * (z_fg(k,cellsOnEdge(1,iEdge)) + z_fg(k,cellsOnEdge(2,iEdge)))
+            if (vert_level(k) == 200100.0) sorted_arr(1,k) = 99999.0
+            sorted_arr(2,k) = u_fg(k,iEdge)
+         end do
+         call mpas_quicksort(nfglevels_actual, sorted_arr)
+         do k=1,nVertLevels
+            target_z = 0.25 * (zgrid(k,cellsOnEdge(1,iEdge)) + zgrid(k+1,cellsOnEdge(1,iEdge)) &
+                             + zgrid(k,cellsOnEdge(2,iEdge)) + zgrid(k+1,cellsOnEdge(2,iEdge)))
+            u(k,iEdge) = vertical_interp(target_z, nfglevels_actual-1, sorted_arr(:,1:nfglevels_actual-1), order=1, extrap=1)
+         end do
+
+      end do
+
+
+      !
+      ! Reconstruct zonal and meridional winds for diagnostic puposes:
+      !
+      call mpas_rbf_interp_initialize(mesh)
+      call mpas_init_reconstruct(mesh)
+      call mpas_reconstruct(mesh, u,                 &
+                            uReconstructX,           &
+                            uReconstructY,           &
+                            uReconstructZ,           &
+                            uReconstructZonal,       &
+                            uReconstructMeridional   &
+                           )
+
+
+      deallocate(sorted_arr)
+
+      ! Diagnose the water vapor mixing ratios:
+      global_sh_min = 0._RKIND
+      global_sh_max = 0._RKIND
+      if(config_use_spechumd) then
+         sh_min = minval(spechum(:,1:nCellsSolve))
+         sh_max = maxval(spechum(:,1:nCellsSolve))
+         call mpas_dmpar_min_real(dminfo,sh_min,global_sh_min)
+         call mpas_dmpar_max_real(dminfo,sh_max,global_sh_max)
+      endif
+      call mpas_log_write('')
+      call mpas_log_write('--- global_sh_min = $r', realArgs=(/global_sh_min/))
+      call mpas_log_write('--- global_sh_max = $r', realArgs=(/global_sh_max/))
+      call mpas_log_write('')
+
+      call mpas_log_write('--- config_use_spechumd = $l', logicArgs=(/config_use_spechumd/))
+      if(.not. config_use_spechumd .or. (global_sh_min==0._RKIND .and. global_sh_max==0._RKIND)) then
+         !--- calculate the saturation mixing ratio and interpolated first-guess relative humidity:
+         if (config_use_spechumd) then
+            call mpas_log_write('config_use_spechumd=T, but specific humidity was not found in ' &
+                                //trim(config_met_prefix)//':'//timestamp(1:13), messageType=MPAS_LOG_WARN)
+         end if
+         call mpas_log_write(' *** initializing water vapor mixing ratio using first-guess relative humidity')
+         call mpas_log_write('')
+
+         do k = 1, nVertLevels
+            do iCell = 1, nCells
+               !
+               ! Note: the RH field provided by ungrib should always be with respect to liquid water,
+               !       hence, we can always call rslf; see the routine fix_gfs_rh in WPS/ungrib/src/rrpr.F .
+               !
+               rs = rslf(pressure(k,iCell),t(k,iCell))
+               scalars(index_qv,k,iCell) = 0.01_RKIND*rs*relhum(k,iCell)
+             enddo
+         enddo
+      else
+         !--- use the interpolated first-guess specific humidity:
+         call mpas_log_write(' *** initializing water vapor mixing ratio using first-guess specific humidity')
+         call mpas_log_write('')
+         do k = 1, nVertLevels
+            do iCell = 1, nCells
+               scalars(index_qv,k,iCell) = spechum(k,iCell)/(1._RKIND-spechum(k,iCell))
+            enddo
+         enddo
+      endif
+
+
+      !
+      ! Diagnose fields needed in initial conditions file (u, w, rho, theta)
+      ! NB: At this point, "rho_zz" is simple dry density, and "theta_m" is regular potential temperature
+      !
+      do iCell=1,nCells
+
+         do k=1,nVertLevels
+            ! PI
+            p(k,iCell) = (pressure(k,iCell) / p0) ** (rgas / cp)
+
+            ! THETA - can compute this using PI instead
+            t(k,iCell) = t(k,iCell) * (p0 / pressure(k,iCell)) ** (rgas / cp)
+
+            ! RHO_ZZ
+            ! MW note. this is from _gfs case and is different from _lbc case.
+            rho_zz(k,iCell) = pressure(k,iCell) / rgas / (p(k,iCell) * t(k,iCell) &
+                              * (1.0 + (rvord - 1.0) * scalars(index_qv,k,iCell)))
+            rho_zz(k,iCell) = rho_zz(k,iCell) / (1.0 + scalars(index_qv,k,iCell))
+         end do
+      end do
+
+
+
+
+      !
+      ! Reference state based on a dry isothermal atmosphere
+      !
+      do iCell=1,nCells
+         do k=1,nVertLevels
+            ztemp    = 0.5*(zgrid(k+1,iCell)+zgrid(k,iCell))
+            ppb(k,iCell) = p0*exp(-gravity*ztemp/(rgas*t0b))      ! pressure_base
+            pb (k,iCell) = (ppb(k,iCell)/p0)**(rgas/cp)           ! exner_base
+            rb (k,iCell) = ppb(k,iCell)/(rgas*t0b)                ! rho_base
+            tb (k,iCell) = t0b/pb(k,iCell)                        ! theta_base
+            rtb(k,iCell) = rb(k,iCell)*tb(k,iCell)                ! rtheta_base
+            p  (k,iCell) = pb(k,iCell)                            ! exner
+            pp (k,iCell) = 0.                                     ! pressure_p
+            rr (k,iCell) = 0.                                     ! rho_p
+         end do
+      end do
+
+
+
+      do iCell=1,nCells
+         k = 1
+
+!  WCS 20130821 - couple with vertical metric, note: rr is coupled here
+         rho_zz(k,iCell) = ((pressure(k,iCell) / p0)**(cv / cp)) * (p0 / rgas) &
+                            / (t(k,iCell)*(1.0 + 1.61*scalars(index_qv,k,iCell))) / zz(k,iCell)
+         rr(k,iCell) = rho_zz(k,iCell) - rb(k,iCell)
+
+         do k=2,nVertLevels
+            it = 0
+            p_check = 2.0 * 0.0001
+            do while ( (it < 30) .and. (p_check > 0.0001) )
+
+               p_check = pp(k,iCell)
+
+!  WCS 20130821 - MPAS hydrostatic relation
+               pp(k,iCell) = pp(k-1,iCell) - (fzm(k)*rr(k,iCell) + fzp(k)*rr(k-1,iCell))*gravity*dzu(k) &
+                                           - (fzm(k)*rho_zz(k,iCell)*scalars(index_qv,k,iCell) &
+                                                  + fzp(k)*rho_zz(k-1,iCell)*scalars(index_qv,k-1,iCell))*gravity*dzu(k)
+               pressure(k,iCell) = pp(k,iCell) + ppb(k,iCell)
+               p(k,iCell) = (pressure(k,iCell) / p0) ** (rgas / cp)
+
+!  WCS 20130821 - couple with vertical metric
+               rho_zz(k,iCell) = pressure(k,iCell) / rgas &
+                     / (p(k,iCell)*t(k,iCell)*(1.0 + 1.61*scalars(index_qv,k,iCell)))/zz(k,iCell)
+               rr(k,iCell) = rho_zz(k,iCell) - rb(k,iCell)
+
+               p_check = abs(p_check - pp(k,iCell))
+
+               it = it + 1
+            end do
+         end do
+      end do
+
+
+
+      ! Compute theta_m and rho-tilde
+      do iCell=1,nCells
+         do k=1,nVertLevels
+            t(k,iCell) = t(k,iCell) * (1.0 + 1.61*scalars(index_qv,k,iCell))
+!  WCS 20130821 - decouple rr from vertical metric
+            rr(k,iCell) = rr(k,iCell)*zz(k,iCell)
+         end do
+      end do
+
+
+
+      do iEdge=1,nEdges
+         do k=1,nVertLevels
+            ru(k,iEdge) = u(k,iEdge) * 0.5*(rho_zz(k,cellsOnEdge(1,iEdge)) + rho_zz(k,cellsOnEdge(2,iEdge)))
+         end do
+      end do
+
+
+
+
+      rw(:,:) = 0.0
+      do iCell=1,nCellsSolve
+
+         do i=1,nEdgesOnCell(iCell)
+            iEdge=edgesOnCell(i,iCell)
+
+            do k = 2, nVertLevels
+               flux =  (fzm(k)*ru(k,iEdge)+fzp(k)*ru(k-1,iEdge))
+               if (iCell == cellsOnEdge(1,iEdge)) then
+                  rw(k,iCell) = rw(k,iCell) - (fzm(k)*zz(k,iCell)+fzp(k)*zz(k-1,iCell))*zb(k,1,iEdge)*flux
+               else
+                  rw(k,iCell) = rw(k,iCell) + (fzm(k)*zz(k,iCell)+fzp(k)*zz(k-1,iCell))*zb(k,2,iEdge)*flux
+               end if
+
+               if (config_theta_adv_order ==3) then
+                  if (iCell == cellsOnEdge(1,iEdge)) then
+                     rw(k,iCell) = rw(k,iCell)    &
+                                  + sign(1.0_RKIND,ru(k,iEdge))*config_coef_3rd_order* &
+                                    (fzm(k)*zz(k,iCell)+fzp(k)*zz(k-1,iCell))*zb3(k,1,iEdge)*flux
+                  else
+                     rw(k,iCell) = rw(k,iCell)    &
+                                  - sign(1.0_RKIND,ru(k,iEdge))*config_coef_3rd_order* &
+                                    (fzm(k)*zz(k,iCell)+fzp(k)*zz(k-1,iCell))*zb3(k,2,iEdge)*flux
+                  end if
+               end if
+
+            end do
+
+         end do
+
+      end do
+
+
+
+      deallocate(vert_level)
+
+
+
+
+      ! Compute rho and theta from rho_zz and theta_m
+      do iCell=1,nCells
+         do k=1,nVertLevels
+            rho(k,iCell) = rho_zz(k,iCell) * zz(k,iCell)
+            theta(k,iCell) = t(k,iCell) / (1.0_RKIND + 1.61_RKIND * scalars(index_qv,k,iCell))
+         end do
+      end do
+
+
+   end subroutine init_atm_case_fdda
+
+
 
    !-----------------------------------------------------------------------
    !  routine init_atm_case_cam_mpas
