@@ -598,7 +598,7 @@
                 <package name="bl_mynn_diags2dextra_in" description="research mode 2D diagnostic variables output in MYNN-EDMF."/>
                 <package name="bl_mynn_diags3d_in" description="additional 3D diagnostic variables output in MYNN-EDMF."/>
                 <package name="sf_noahmp_in" description="parameterization of NOAH-MP land surface scheme."/>
-		<package name="bl_myj_in" description="parameterization of MYJ Planetary Boundary Layer."/>
+                <package name="bl_myj_in" description="parameterization of MYJ Planetary Boundary Layer."/>
                 <package name="lsm_ruc_in" description="parameterization of the RUC land surface."/>
                 <package name="lsm_noah_in" description="parameterization of the Noah land surface."/>
                 <package name="iau" description="Incremental Analysis Update"/>
@@ -1063,20 +1063,20 @@
 			<var name="rthratensw"/>
 			<var name="rthratenlw"/>
 			<var name="vcpool" packages="cu_grell_freitas_li_in"/>
-                        <var name="sub3d_rthcuten" packages="cu_grell_freitas_li_in"/>
-                        <var name="sub3d_rqvcuten" packages="cu_grell_freitas_li_in"/>
-                        <var name="sub3d_rucuten" packages="cu_grell_freitas_li_in"/>
-                        <var name="sub3d_rvcuten" packages="cu_grell_freitas_li_in"/>
-                        <var name="sigma_deep" packages="cu_grell_freitas_li_in"/>
+			<var name="sub3d_rthcuten" packages="cu_grell_freitas_li_in"/>
+			<var name="sub3d_rqvcuten" packages="cu_grell_freitas_li_in"/>
+			<var name="sub3d_rucuten" packages="cu_grell_freitas_li_in"/>
+			<var name="sub3d_rvcuten" packages="cu_grell_freitas_li_in"/>
+			<var name="sigma_deep" packages="cu_grell_freitas_li_in"/>
 			<var name="sigma_deep_far" packages="cu_grell_freitas_li_in"/>
 			<var name="rthfddaten"/>
 			<var name="rqvfddaten"/>
 			<var name="rufddaten"/>
 			<var name="rvfddaten"/>
 			<var name="theta_fdda"/>
-	                <var name="qv_fdda"/>
-	                <var name="u_fdda"/>
-	                <var name="v_fdda"/>
+			<var name="qv_fdda"/>
+			<var name="u_fdda"/>
+			<var name="v_fdda"/>
 			<var name="sfc_albbck"/>
 			<var name="skintemp"/>
 			<var name="snow"/>
@@ -2777,7 +2777,7 @@
                 <var name="rvfddaten" type="real" dimensions="nVertLevels nCells Time" units="m s^{-1}"
                      description="tendency of meridional wind component due to FDDA"/>
 
-	        <var name="rufddaten_Edge" type="real" dimensions="nVertLevels nEdges Time" units="m s^{-1}"
+		<var name="rufddaten_Edge" type="real" dimensions="nVertLevels nEdges Time" units="m s^{-1}"
                      description="tendency of horizontal normal velocity due to FDDA"/>
 
         </var_struct>
